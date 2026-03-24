@@ -5026,14 +5026,28 @@ EmitOp_Rel:
     if (baseAddress == Globals::kNoBaseAddress || _section->id() != 0) {
       // Create a new RelocEntry as we cannot calculate the offset right now.
       RelocEntry* re;
-      err = _code->newRelocEntry(&re, RelocType::kAbsToRel);
+      RelocType relocType = instInfo->_encoding == InstDB::kEncodingBaseBranchRel
+        ? RelocType::kA64AddressEntry
+        : RelocType::kAbsToRel;
+
+      err = _code->newRelocEntry(&re, relocType);
       if (err)
         goto Failed;
 
       re->_sourceSectionId = _section->id();
       re->_sourceOffset = codeOffset;
       re->_format = offsetFormat;
-      re->_payload = rmRel->as<Imm>().valueAs<uint64_t>() + 4u;
+
+      re->_payload = rmRel->as<Imm>().valueAs<uint64_t>();
+      if (relocType == RelocType::kAbsToRel)
+        re->_payload += 4u;
+
+      if (relocType == RelocType::kA64AddressEntry) {
+        err = _code->addAddressToAddressTable(re->_payload);
+        if (ASMJIT_UNLIKELY(err))
+          goto Failed;
+      }
+
       goto EmitOp;
     }
     else {

@@ -229,6 +229,57 @@ public:
   //! \}
 };
 
+//! Entry in a veneer table (for AArch64 branch trampolines).
+class VeneerEntry : public ZoneTreeNodeT<VeneerEntry> {
+public:
+  ASMJIT_NONCOPYABLE(VeneerEntry)
+
+  //! \name Members
+  //! \{
+
+  //! Target address.
+  uint64_t _address;
+  //! Offset in veneer section.
+  uint64_t _offset;
+  //! Whether this is a "link" veneer (as in branch-with-link instruction).
+  bool _isLink;
+
+  //! \}
+
+  //! \name Construction & Destruction
+  //! \{
+
+  ASMJIT_INLINE_NODEBUG explicit VeneerEntry(uint64_t address, bool isLink) noexcept
+    : _address(address),
+      _offset(0xFFFFFFFFFFFFFFFFu),
+      _isLink(isLink) {}
+
+  //! \}
+
+  //! \name Accessors
+  //! \{
+
+  ASMJIT_INLINE_NODEBUG uint64_t address() const noexcept { return _address; }
+  ASMJIT_INLINE_NODEBUG uint64_t offset() const noexcept { return _offset; }
+  ASMJIT_INLINE_NODEBUG bool isLink() const noexcept { return _isLink; }
+
+  ASMJIT_INLINE_NODEBUG bool hasAssignedOffset() const noexcept { return _offset != 0xFFFFFFFFFFFFFFFFu; }
+
+  ASMJIT_INLINE_NODEBUG bool operator<(const VeneerEntry& other) const noexcept {
+    if (_address != other._address)
+      return _address < other._address;
+    return _isLink < other._isLink;
+  }
+
+  ASMJIT_INLINE_NODEBUG bool operator>(const VeneerEntry& other) const noexcept {
+    if (_address != other._address)
+      return _address > other._address;
+    return _isLink > other._isLink;
+  }
+
+  //! \}
+};
+
 //! Entry in an address table.
 class AddressTableEntry : public ZoneTreeNodeT<AddressTableEntry> {
 public:
@@ -508,7 +559,9 @@ enum class RelocType : uint32_t {
   //! Relocate absolute to relative.
   kAbsToRel = 4,
   //! Relocate absolute to relative or use trampoline.
-  kX64AddressEntry = 5
+  kX64AddressEntry = 5,
+  //! AArch64 address entry for branch instructions with fallback to address table.
+  kA64AddressEntry = 6
 };
 
 //! Relocation entry.
@@ -750,6 +803,10 @@ public:
 
   //! Count of label links, which are not resolved.
   size_t _unresolvedLinkCount;
+  //! Pointer to a veneer section for AArch64 (or null if this section doesn't exist).
+  Section* _veneerSection;
+  //! Veneer entries.
+  ZoneTree<VeneerEntry> _veneerEntries;
   //! Pointer to an address table section (or null if this section doesn't exist).
   Section* _addressTableSection;
   //! Address table entries.
@@ -907,6 +964,27 @@ public:
   //!
   //! \note Text section is always the first section in \ref CodeHolder::sections() array.
   ASMJIT_INLINE_NODEBUG Section* textSection() const noexcept { return _sections[0]; }
+
+  //! Tests whether '.veneer' section exists.
+  ASMJIT_INLINE_NODEBUG bool hasVeneerSection() const noexcept { return _veneerSection != nullptr; }
+
+  //! Returns '.veneer' section.
+  //!
+  //! This section is used exclusively by AsmJit to store branch extension
+  //! trampolines for AArch64.
+  //!
+  //! \note This section is created on demand, the returned pointer can be null.
+  ASMJIT_INLINE_NODEBUG Section* veneerSection() const noexcept { return _veneerSection; }
+
+  //! Ensures that '.veneer' section exists (creates it if it doesn't) and
+  //! returns it. Can return `nullptr` on out of memory condition.
+  ASMJIT_API Section* ensureVeneerSection() noexcept;
+
+  //! Used to add a veneer entry to the veneer section.
+  //!
+  //! This implicitly calls `ensureVeneerSection()` and then creates `VeneerEntry` that is inserted
+  //! to `_veneerEntries`. If the address and link-kind already exists this operation does nothing.
+  ASMJIT_API Error addVeneerToVeneerSection(VeneerEntry** veneer, uint64_t address, bool isLink) noexcept;
 
   //! Tests whether '.addrtab' section exists.
   ASMJIT_INLINE_NODEBUG bool hasAddressTable() const noexcept { return _addressTableSection != nullptr; }

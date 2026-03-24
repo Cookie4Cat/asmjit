@@ -18,6 +18,7 @@ ASMJIT_BEGIN_NAMESPACE
 // =======
 
 static const char CodeHolder_addrTabName[] = ".addrtab";
+static const char CodeHolder_veneerName[] = ".veneer";
 
 //! Encode MOD byte.
 static inline uint32_t x86EncodeMod(uint32_t m, uint32_t o, uint32_t rm) noexcept {
@@ -100,6 +101,8 @@ static void CodeHolder_resetInternal(CodeHolder* self, ResetPolicy resetPolicy) 
   self->_sectionsByOrder.reset();
 
   self->_unresolvedLinkCount = 0;
+  self->_veneerSection = nullptr;
+  self->_veneerEntries.reset();
   self->_addressTableSection = nullptr;
   self->_addressTableEntries.reset();
 
@@ -126,6 +129,7 @@ CodeHolder::CodeHolder(const Support::Temporary* temporary) noexcept
     _zone(16u * 1024u, 1, temporary),
     _allocator(&_zone),
     _unresolvedLinkCount(0),
+    _veneerSection(nullptr),
     _addressTableSection(nullptr) {}
 
 CodeHolder::~CodeHolder() noexcept {
@@ -425,6 +429,45 @@ Section* CodeHolder::ensureAddressTableSection() noexcept {
              _environment.registerSize(),
              std::numeric_limits<int32_t>::max());
   return _addressTableSection;
+}
+
+Section* CodeHolder::ensureVeneerSection() noexcept {
+  if (_veneerSection)
+    return _veneerSection;
+
+  newSection(&_veneerSection,
+             CodeHolder_veneerName,
+             sizeof(CodeHolder_veneerName) - 1,
+             SectionFlags::kExecutable | SectionFlags::kReadOnly,
+             16,
+             std::numeric_limits<int32_t>::max() - 1);
+  return _veneerSection;
+}
+
+Error CodeHolder::addVeneerToVeneerSection(VeneerEntry** veneer, uint64_t address, bool isLink) noexcept {
+  *veneer = nullptr;
+
+  VeneerEntry veneerKey(address, isLink);
+  VeneerEntry* existing = _veneerEntries.get(veneerKey);
+  if (existing) {
+    *veneer = existing;
+    return kErrorOk;
+  }
+
+  Section* section = ensureVeneerSection();
+  if (ASMJIT_UNLIKELY(!section))
+    return DebugUtils::errored(kErrorOutOfMemory);
+
+  VeneerEntry* created = _zone.newT<VeneerEntry>(address, isLink);
+  if (ASMJIT_UNLIKELY(!created))
+    return DebugUtils::errored(kErrorOutOfMemory);
+
+  created->_offset = section->_virtualSize;
+  section->_virtualSize += 8;
+  _veneerEntries.insert(created);
+
+  *veneer = created;
+  return kErrorOk;
 }
 
 Error CodeHolder::addAddressToAddressTable(uint64_t address) noexcept {
@@ -914,6 +957,46 @@ size_t CodeHolder::codeSize() const noexcept {
   return size_t(offset);
 }
 
+static Error CodeHolder_emitA64Veneers(CodeHolder* self, VeneerEntry* node, uint64_t baseAddress, uint32_t addressSize, Section* veneerSection, Section* addressTableSection, uint8_t* veneerData) noexcept {
+  if (!node)
+    return kErrorOk;
+
+  if (ASMJIT_UNLIKELY(!addressTableSection))
+    return DebugUtils::errored(kErrorInvalidRelocEntry);
+
+  ASMJIT_PROPAGATE(CodeHolder_emitA64Veneers(self, node->left(), baseAddress, addressSize, veneerSection, addressTableSection, veneerData));
+
+  ASMJIT_ASSERT(node->hasAssignedOffset());
+
+  AddressTableEntry* atEntry = self->_addressTableEntries.get(node->address());
+  ASMJIT_ASSERT(atEntry != nullptr);
+  ASMJIT_ASSERT(atEntry->hasAssignedSlot());
+
+  uint64_t veneerPc = baseAddress + veneerSection->offset() + node->offset();
+  size_t atEntryIndex = size_t(atEntry->slot()) * addressSize;
+  uint64_t addrTableAddr = baseAddress + addressTableSection->offset() + uint64_t(atEntryIndex);
+  int64_t ldrDisplacement = int64_t(addrTableAddr - veneerPc);
+
+  // LDR literal uses 19-bit signed offset scaled by 4 (word-aligned), giving ±1MB range.
+  if ((ldrDisplacement & 3) != 0 || !Support::isEncodableOffset64(ldrDisplacement >> 2, 19))
+    return DebugUtils::errored(kErrorRelocOffsetOutOfRange);
+
+  int64_t ldrOffset = ldrDisplacement >> 2;
+
+  // LDR x16, [PC, #offset] (literal form): 0x58000000 | (imm19 << 5) | Rt.
+  uint32_t ldrInstr = 0x58000000u | ((uint32_t(ldrOffset) & 0x7FFFFu) << 5) | 16u;
+
+  // BR x16: 0xD61F0200, BLR x16: 0xD63F0200.
+  uint32_t brInstr = node->isLink() ? 0xD63F0200u : 0xD61F0200u;
+
+  size_t veneerOffset = size_t(node->offset());
+  Support::writeU32uLE(veneerData + veneerOffset, ldrInstr);
+  Support::writeU32uLE(veneerData + veneerOffset + 4, brInstr);
+
+  ASMJIT_PROPAGATE(CodeHolder_emitA64Veneers(self, node->right(), baseAddress, addressSize, veneerSection, addressTableSection, veneerData));
+  return kErrorOk;
+}
+
 Error CodeHolder::relocateToBase(uint64_t baseAddress) noexcept {
   // Base address must be provided.
   if (ASMJIT_UNLIKELY(baseAddress == Globals::kNoBaseAddress))
@@ -1042,6 +1125,60 @@ Error CodeHolder::relocateToBase(uint64_t baseAddress) noexcept {
         break;
       }
 
+      case RelocType::kA64AddressEntry: {
+        size_t valueOffset = size_t(re->sourceOffset()) + re->format().valueOffset();
+        if (re->format().valueSize() != 4)
+          return DebugUtils::errored(kErrorInvalidRelocEntry);
+
+        // First check whether a direct branch is possible (±128MB range).
+        value -= baseAddress + sectionOffset + sourceOffset;
+        int64_t signedValue = int64_t(value);
+        if ((signedValue & 3) == 0) {
+          int64_t scaledOffset = signedValue >> 2;
+          if (Support::isEncodableOffset64(scaledOffset, 26))
+            break;
+        }
+
+        // Out-of-range branch: use a veneer.
+        uint32_t instruction = Support::readU32uLE(buffer + valueOffset);
+        uint32_t opcodeBits = instruction & 0xFC000000u;
+        bool isLink = (opcodeBits == 0x94000000u);
+
+        if (opcodeBits != 0x14000000u && !isLink)
+          return DebugUtils::errored(kErrorInvalidRelocEntry);
+
+        VeneerEntry* veneer;
+        ASMJIT_PROPAGATE(addVeneerToVeneerSection(&veneer, re->payload(), isLink));
+
+        AddressTableEntry* atEntry = _addressTableEntries.get(re->payload());
+        if (ASMJIT_UNLIKELY(!atEntry))
+          return DebugUtils::errored(kErrorInvalidRelocEntry);
+
+        // Cannot be null as we have just matched the `AddressTableEntry`.
+        ASMJIT_ASSERT(addressTableSection != nullptr);
+
+        if (!atEntry->hasAssignedSlot())
+          atEntry->_slot = addressTableEntryCount++;
+
+        size_t atEntryIndex = size_t(atEntry->slot()) * addressSize;
+        Support::writeU64uLE(addressTableEntryData + atEntryIndex, re->payload());
+
+        Section* veneerSection = _veneerSection;
+        ASMJIT_ASSERT(veneerSection != nullptr);
+        ASMJIT_ASSERT(veneer->hasAssignedOffset());
+
+        uint64_t veneerAddr = baseAddress + veneerSection->offset() + veneer->offset();
+        uint64_t branchAddr = baseAddress + sectionOffset + sourceOffset;
+        int64_t veneerDisplacement = int64_t(veneerAddr - branchAddr);
+
+        // B/BL immediate is signed 28-bit displacement with lowest 2 bits zero.
+        if ((veneerDisplacement & 3) != 0 || !Support::isEncodableOffset64(veneerDisplacement >> 2, 26))
+          return DebugUtils::errored(kErrorRelocOffsetOutOfRange);
+
+        value = uint64_t(veneerDisplacement);
+        break;
+      }
+
       default:
         return DebugUtils::errored(kErrorInvalidRelocEntry);
     }
@@ -1049,6 +1186,16 @@ Error CodeHolder::relocateToBase(uint64_t baseAddress) noexcept {
     if (!CodeWriterUtils::writeOffset(buffer + re->sourceOffset(), int64_t(value), re->format())) {
       return DebugUtils::errored(kErrorInvalidRelocEntry);
     }
+  }
+
+  // Emit veneer instructions after we know section offsets and assigned address-table slots.
+  if (_veneerSection && !_veneerEntries.empty()) {
+    Section* veneerSection = _veneerSection;
+    ASMJIT_PROPAGATE(reserveBuffer(&veneerSection->_buffer, size_t(veneerSection->virtualSize())));
+    uint8_t* veneerData = veneerSection->_buffer.data();
+
+    ASMJIT_PROPAGATE(CodeHolder_emitA64Veneers(this, _veneerEntries.root(), baseAddress, addressSize, veneerSection, addressTableSection, veneerData));
+    veneerSection->_buffer._size = size_t(veneerSection->virtualSize());
   }
 
   // Fixup the virtual size of the address table if it's the last section.
